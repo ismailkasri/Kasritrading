@@ -1,0 +1,20 @@
+{
+  "name": "solana-memecoin-sniper-bot",
+  "version": "1.0.0",
+  "description": "Automated Solana Memecoin Discovery & Trading Telegram Bot with 9-point security filtering, Helius RPC, and Jupiter Swap API",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.98.0",
+    "axios": "^1.7.9",
+    "bs58": "^6.0.0",
+    "dotenv": "^16.4.7",
+    "telegraf": "^4.16.3",
+    "ws": "^8.18.0"
+  }
+}
