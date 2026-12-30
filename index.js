@@ -13,9 +13,15 @@ const {
   Connection,
   Keypair,
   PublicKey,
+  Transaction,
   VersionedTransaction,
   LAMPORTS_PER_SOL,
 } = require('@solana/web3.js');
+const {
+  createCloseAccountInstruction,
+  TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+} = require('@solana/spl-token');
 
 // ============================================================================
 // 1. ENVIRONMENT & SECURITY CONFIGURATION
@@ -195,7 +201,7 @@ async function getWalletTokenBalance(mintAddress) {
       decimals = Number(info.decimals ?? decimals);
     }
   }
-  return { raw: totalRaw, decimals };
+  return { raw: totalRaw, decimals, accounts: res.value };
 }
 
 function jupiterHeaders() {
@@ -244,11 +250,21 @@ function pickBestSolanaPair(pairs, mintAddress) {
   const solPairs = pairs.filter(
     (p) =>
       String(p.chainId || '').toLowerCase() === 'solana' &&
-      (!mintAddress || p.baseToken?.address === mintAddress || p.quoteToken?.address === mintAddress)
+      (!mintAddress || p.baseToken?.address === mintAddress)
   );
   if (solPairs.length === 0) return null;
   solPairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
   return solPairs[0];
+}
+
+async function getSolUsdPrice() {
+  try {
+    const pairs = await fetchDexScreenerPairs(WSOL_MINT);
+    const best = pickBestSolanaPair(pairs, WSOL_MINT);
+    return Number(best?.priceUsd || 0);
+  } catch {
+    return 0;
+  }
 }
 
 // ============================================================================
@@ -739,7 +755,7 @@ async function passesStrictFilters(mintAddress) {
 }
 
 // ============================================================================
-// 6. JUPITER SWAP EXECUTION (BUY & SELL)
+// 6. JUPITER SWAP EXECUTION (BUY, SELL & AUTO RENT RECLAIM)
 // ============================================================================
 async function signAndSendJupiterSwap(quoteResponse) {
   const { data: swapData } = await axios.post(
@@ -792,6 +808,83 @@ async function signAndSendJupiterSwap(quoteResponse) {
   return txid;
 }
 
+async function reclaimEmptyTokenAccountsRent(mintAddress) {
+  const mintPubkey = new PublicKey(mintAddress);
+  const tokenAccountsRes = await connection.getParsedTokenAccountsByOwner(
+    wallet.publicKey,
+    { mint: mintPubkey },
+    'confirmed'
+  );
+
+  const emptyAccounts = [];
+  let expectedLamports = 0;
+
+  for (const acc of tokenAccountsRes.value) {
+    const rawAmount = BigInt(acc.account.data?.parsed?.info?.tokenAmount?.amount || '0');
+    if (rawAmount === 0n) {
+      const ownerProgram = acc.account.owner;
+      const programId =
+        ownerProgram && ownerProgram.equals(TOKEN_2022_PROGRAM_ID)
+          ? TOKEN_2022_PROGRAM_ID
+          : TOKEN_PROGRAM_ID;
+
+      emptyAccounts.push({ pubkey: acc.pubkey, programId });
+      expectedLamports += Number(acc.account.lamports || 0);
+    }
+  }
+
+  if (emptyAccounts.length === 0) {
+    return { closedCount: 0, rentReclaimedSol: 0, closeTxid: null };
+  }
+
+  const closeTx = new Transaction();
+  for (const item of emptyAccounts) {
+    closeTx.add(
+      createCloseAccountInstruction(
+        item.pubkey,       // Empty SPL Token Account to close
+        wallet.publicKey,  // Destination for reclaimed SOL rent
+        wallet.publicKey,  // Authority / Owner
+        [],                // Multi-signers
+        item.programId     // SPL Token or Token-2022 program ID
+      )
+    );
+  }
+
+  const latestBlockhash = await connection.getLatestBlockhash('confirmed');
+  closeTx.recentBlockhash = latestBlockhash.blockhash;
+  closeTx.feePayer = wallet.publicKey;
+  closeTx.sign(wallet);
+
+  const closeTxid = await connection.sendRawTransaction(closeTx.serialize(), {
+    skipPreflight: false,
+    maxRetries: 3,
+  });
+
+  const confirmation = await connection.confirmTransaction(
+    {
+      signature: closeTxid,
+      blockhash: latestBlockhash.blockhash,
+      lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+    },
+    'confirmed'
+  );
+
+  if (confirmation.value?.err) {
+    throw new Error(`CloseAccount tx failed: ${JSON.stringify(confirmation.value.err)}`);
+  }
+
+  const rentReclaimedSol = expectedLamports / LAMPORTS_PER_SOL;
+  console.log(
+    `[RENT RECLAIM] Closed ${emptyAccounts.length} empty account(s) for ${mintAddress} -> +${rentReclaimedSol.toFixed(6)} SOL (${closeTxid})`
+  );
+
+  return {
+    closedCount: emptyAccounts.length,
+    rentReclaimedSol,
+    closeTxid,
+  };
+}
+
 async function executeBuy(mintAddress, amountSol, source = 'auto', prefetchedPair = null) {
   const solBalance = await getSolBalance();
   if (solBalance < amountSol + 0.01) {
@@ -836,13 +929,31 @@ async function executeBuy(mintAddress, amountSol, source = 'auto', prefetchedPai
   }
 
   const symbol = pair?.baseToken?.symbol || shortMint(mintAddress);
-  const entryPriceUsd = Number(pair?.priceUsd || 0);
+  let entryPriceUsd = Number(pair?.priceUsd || 0);
+
+  // Fallback USD entry price calculation via SOL/USD if DexScreener hasn't indexed price yet
+  if (entryPriceUsd <= 0 && walletRaw > 0n) {
+    const solUsd = await getSolUsdPrice();
+    const tokensUi = Number(walletRaw) / Math.pow(10, decimals);
+    if (solUsd > 0 && tokensUi > 0) {
+      entryPriceUsd = (amountSol * solUsd) / tokensUi;
+    }
+  }
 
   const existing = activePositions.get(mintAddress);
+  let mergedEntryPriceUsd = entryPriceUsd;
+  if (existing && existing.entryPriceUsd > 0 && entryPriceUsd > 0) {
+    const prevSol = existing.entrySolSpent || amountSol;
+    mergedEntryPriceUsd =
+      (existing.entryPriceUsd * prevSol + entryPriceUsd * amountSol) / (prevSol + amountSol);
+  } else if (entryPriceUsd <= 0) {
+    mergedEntryPriceUsd = existing?.entryPriceUsd || 0;
+  }
+
   const position = {
     mint: mintAddress,
     symbol,
-    entryPriceUsd: entryPriceUsd > 0 ? entryPriceUsd : existing?.entryPriceUsd || 0,
+    entryPriceUsd: mergedEntryPriceUsd,
     entrySolSpent: (existing?.entrySolSpent || 0) + amountSol,
     tokenAmountRaw: walletRaw.toString(),
     decimals,
@@ -856,6 +967,12 @@ async function executeBuy(mintAddress, amountSol, source = 'auto', prefetchedPai
   activePositions.set(mintAddress, position);
   seenBoughtMints.add(mintAddress);
   savePositions();
+
+  console.log(
+    `[POSITION REGISTERED] ${symbol} (${mintAddress}) | Source: ${source} | Entry: $${
+      position.entryPriceUsd ? position.entryPriceUsd.toPrecision(5) : 'N/A'
+    } | Active Positions: ${activePositions.size}`
+  );
 
   return { txid, position };
 }
@@ -907,8 +1024,18 @@ async function executeSell(mintAddress, percentage = 100, reason = 'Manual Sell'
       pnlText = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}%`;
     }
 
+    let rentInfo = { closedCount: 0, rentReclaimedSol: 0, closeTxid: null };
+
     if (percentage >= 100) {
       activePositions.delete(mintAddress);
+
+      // Automatically close empty SPL Token Account(s) & reclaim ~0.002039 SOL rent
+      try {
+        await sleep(1200);
+        rentInfo = await reclaimEmptyTokenAccountsRent(mintAddress);
+      } catch (rentErr) {
+        console.warn(`[RENT RECLAIM WARN] ${mintAddress}: ${rentErr.message}`);
+      }
     } else if (position) {
       const remaining = effectiveRaw - sellAmountRaw;
       position.tokenAmountRaw = (remaining > 0n ? remaining : 0n).toString();
@@ -917,23 +1044,31 @@ async function executeSell(mintAddress, percentage = 100, reason = 'Manual Sell'
     savePositions();
 
     const symbol = escapeHtml(position?.symbol || shortMint(mintAddress));
+    let rentLine = '';
+    if (percentage >= 100 && rentInfo.closedCount > 0 && rentInfo.closeTxid) {
+      rentLine =
+        `♻️ <b>Rent Reclaimed:</b> +${rentInfo.rentReclaimedSol.toFixed(6)} SOL ` +
+        `(<a href="https://solscan.io/tx/${rentInfo.closeTxid}">Close Tx</a>)\n`;
+    }
+
     const alertMsg =
       `🔔 <b>POSITION SOLD (${percentage}%)</b>\n\n` +
       `🪙 <b>Token:</b> ${symbol} (<code>${mintAddress}</code>)\n` +
       `📌 <b>Reason:</b> ${escapeHtml(reason)}\n` +
       (pnlText ? `📈 <b>Est. PnL:</b> ${pnlText}\n` : '') +
       `💰 <b>Est. SOL Received:</b> ${solReceived.toFixed(4)} SOL\n` +
-      `🔗 <a href="https://solscan.io/tx/${txid}">View on Solscan</a>`;
+      rentLine +
+      `🔗 <a href="https://solscan.io/tx/${txid}">View Swap on Solscan</a>`;
 
     await sendAdminAlert(alertMsg);
-    return { txid, solReceived, pnlText };
+    return { txid, solReceived, pnlText, ...rentInfo };
   } finally {
     sellingTokens.delete(mintAddress);
   }
 }
 
 // ============================================================================
-// 7. 3-SECOND POSITION MONITOR (TP / SL / TIME-STOP)
+// 7. 3-SECOND POSITION MONITOR (TP / SL / TIME-STOP FOR AUTO & MANUAL BUYS)
 // ============================================================================
 let monitorRunning = false;
 
@@ -991,7 +1126,7 @@ async function monitorPositionsTick() {
       }
 
       if (exitReason) {
-        console.log(`[EXIT TRIGGER] ${mint} -> ${exitReason}`);
+        console.log(`[EXIT TRIGGER] ${mint} (${pos.source || 'auto'}) -> ${exitReason}`);
         try {
           await executeSell(mint, 100, exitReason);
         } catch (err) {
@@ -1052,7 +1187,7 @@ async function buildDashboardText() {
     `• TP / SL: <b>+50% (1.5x) / -25%</b>\n` +
     `• Time-Stop: <b>${state.timeStopMinutes} mins</b>\n` +
     `• Active Positions: <b>${activePositions.size}</b>\n\n` +
-    `💡 <i>Paste any Solana Contract Address (CA) in chat for an instant manual buy.</i>`
+    `💡 <i>Paste any Solana Contract Address (CA) in chat for an instant manual buy (auto-tracked with TP/SL/Time-Stop).</i>`
   );
 }
 
@@ -1183,9 +1318,10 @@ async function renderPositionsMenu(ctx) {
     const remainingMs = Math.max(0, timeStopMs - (now - Number(pos.entryTimestamp || now)));
     const remainingMins = Math.ceil(remainingMs / 60000);
     const symbol = escapeHtml(pos.symbol || shortMint(mint));
+    const tag = pos.source === 'manual' ? '🖐 Manual' : '🤖 Auto';
 
     text +=
-      `🪙 <b>${symbol}</b> | <code>${shortMint(mint)}</code>\n` +
+      `🪙 <b>${symbol}</b> (${tag}) | <code>${shortMint(mint)}</code>\n` +
       `   • PnL: <b>${pnlStr}</b> | Time Left: <b>${remainingMins}m</b>\n` +
       `   • Entry: $${pos.entryPriceUsd ? pos.entryPriceUsd.toPrecision(4) : 'N/A'} → Now: $${
         livePrice ? livePrice.toPrecision(4) : 'N/A'
@@ -1261,7 +1397,7 @@ bot.command('settime', async (ctx) => {
   return ctx.reply(`✅ Time-Stop updated to <b>${val} minutes</b>`, { parse_mode: 'HTML' });
 });
 
-// Paste Solana CA in Chat -> Immediate Manual Buy
+// Paste Solana CA in Chat -> Immediate Manual Buy (auto-tracked by 3s TP/SL/Time-Stop Monitor)
 bot.on('text', async (ctx) => {
   const input = ctx.message.text.trim();
   if (input.startsWith('/')) return;
@@ -1277,11 +1413,13 @@ bot.on('text', async (ctx) => {
 
   try {
     const { txid, position } = await executeBuy(input, state.buyAmountSol, 'manual');
+    const entryStr = position.entryPriceUsd ? `$${position.entryPriceUsd.toPrecision(4)}` : 'Pending';
     await ctx.reply(
       `✅ <b>MANUAL BUY EXECUTED</b>\n\n` +
         `🪙 <b>Token:</b> ${escapeHtml(position.symbol)} (<code>${input}</code>)\n` +
         `💵 <b>Spent:</b> ${state.buyAmountSol} SOL\n` +
-        `🎯 <b>TP:</b> +50% | <b>SL:</b> -25% | <b>Time-Stop:</b> ${state.timeStopMinutes}m\n` +
+        `💲 <b>Entry Price:</b> ${entryStr}\n` +
+        `🎯 <b>Auto-Exit Active:</b> TP +50% (1.5x) | SL -25% | Time-Stop ${state.timeStopMinutes}m\n` +
         `🔗 <a href="https://solscan.io/tx/${txid}">View on Solscan</a>`,
       { parse_mode: 'HTML', disable_web_page_preview: true }
     );
